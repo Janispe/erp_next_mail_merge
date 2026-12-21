@@ -7,7 +7,7 @@ import { Icon } from "./Icon.jsx";
 import { SNIPPETS } from "../data.js";
 import { buildExtensions } from "../tiptap/extensions.js";
 import { decorateForTiptap, serializeToTokens, groupForToken } from "../tiptap/tokens.js";
-import { diffTokens } from "../tiptap/validateJinja.js";
+import { diffTokens, safeRowControls } from "../tiptap/validateJinja.js";
 import { loadPref, savePref } from "../persist.js";
 
 const pageSimPluginKey = new PluginKey("hvPageSimulation");
@@ -1051,7 +1051,7 @@ export const Editor = ({
 	useEffect(() => {
 		if (!editor) return;
 		const original = template.htmlContent || "";
-		editor.commands.setContent(decorateForTiptap(original), false);
+		editor.commands.setContent(safeRowControls(original) ? decorateForTiptap(original) : "", false);
 		schedulePageSimulation(editor);
 		// Token-Erhalt-Check: ging beim Laden ein Token verloren (nicht modellierbare Struktur)?
 		const back = serializeToTokens(editor.getHTML());
@@ -1125,13 +1125,13 @@ export const Editor = ({
 		if (!editor || !contentRef) return;
 		contentRef.current = {
 			editor,
-			getHtml: () => serializeToTokens(editor.getHTML()),
+			getHtml: () => safety ? template.htmlContent : serializeToTokens(editor.getHTML()),
 			insertToken: (raw) => insertRawToken(editor, raw),
 		};
 		return () => {
 			if (contentRef.current && contentRef.current.editor === editor) contentRef.current = null;
 		};
-	}, [editor, contentRef]);
+	}, [editor, contentRef, safety, template.htmlContent]);
 
 	// --- Kontrollfluss-Menü (Jinja-Snippets) ---
 	const [slashOpen, setSlashOpen] = useState(false);
@@ -1204,7 +1204,7 @@ export const Editor = ({
 						{Object.keys(safety.lost || {}).length
 							? ` (z. B. ${Object.keys(safety.lost).slice(0, 3).join(", ")})`
 							: ""}
-						. Read-only — bitte im klassischen Formular bearbeiten.
+						. Schreibgeschützt. Bitte HTML + Jinja verwenden.
 					</span>
 				</div>
 			)}

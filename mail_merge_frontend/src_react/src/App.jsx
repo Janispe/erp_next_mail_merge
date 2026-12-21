@@ -21,7 +21,7 @@ import {
   uploadImage, embedded,
   loadTemplateVersionDraft,
 } from "./api.js";
-import { validateJinjaBalance } from "./tiptap/validateJinja.js";
+import { validateJinjaBalance, safeRowControls } from "./tiptap/validateJinja.js";
 import { loadPref, savePref } from "./persist.js";
 
 // Sentinel-Zielobjekt „Beispielwerte" (kein echter Datensatz → Split-Preview).
@@ -267,11 +267,15 @@ export const App = () => {
         "Speichern blockiert: Diese Vorlage enthält Strukturen, die der Editor nicht verlustfrei " +
         "abbilden kann (z. B. ein nicht unterstützter Schleifen-/Tabellen-Aufbau).\n\n" +
         "Verlorene Tokens: " + Object.keys(editorSafety.lost || {}).join(", ") +
-        "\n\nBitte diese Vorlage vorerst im klassischen Formular bearbeiten."
+        "\n\nBitte HTML + Jinja verwenden."
       );
       return false;
     }
     const html = contentRef.current ? contentRef.current.getHtml() : (template.htmlContent || "");
+    if (!safeRowControls(html)) {
+      alert("Diese Tabellensteuerung kann nicht sicher gespeichert werden. Bitte HTML + Jinja verwenden.");
+      return false;
+    }
     // Jinja-Balance-Warnung (nicht blockierend).
     const bal = validateJinjaBalance(html);
     if (!bal.ok) {

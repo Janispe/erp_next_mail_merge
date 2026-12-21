@@ -18,6 +18,7 @@ from jinja2.exceptions import TemplateError, TemplateRuntimeError
 # Muss derselbe sein wie im Serienbrief Durchlauf-Render, damit die Vorlagen-Preview
 # pixel-für-pixel zur finalen PDF passt — frappe.utils.pdf.get_pdf ist hardcoded auf
 # wkhtmltopdf und würde Spacing/Footer/Paged-Media anders rendern.
+from mail_merge.mail_merge.utils.table_rows import RichTextRows
 from mail_merge.mail_merge.utils.pdf_engine import render_pdf as get_pdf
 from mail_merge.mail_merge.utils.serienbrief_fonts import (
 	get_serienbrief_font_face_css,
@@ -38,7 +39,9 @@ from mail_merge.mail_merge.utils.textbaustein_loader import (
 )
 
 
-class SerienbriefVorlage(Document):
+class SerienbriefVorlage(RichTextRows, Document):
+	rich_text_field = "content"
+
 	def validate(self):
 		previous = self.get_doc_before_save()
 		if previous and previous.get("assistant_created"):
