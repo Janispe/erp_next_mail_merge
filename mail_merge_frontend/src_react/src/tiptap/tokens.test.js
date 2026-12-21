@@ -28,6 +28,33 @@ function expectTokensPreserved(dbHtml) {
 }
 
 describe("Token-Round-Trip", () => {
+	it("behält die Klassen von Absätzen und Überschriften beim erneuten Speichern", () => {
+		const db =
+			'<p class="text-right">{{ betrag }}</p>' +
+			'<h2 class="brief-titel" style="text-align: center">{{ titel }}</h2>';
+		const once = expectTokensPreserved(db);
+		const twice = expectTokensPreserved(once);
+		expect(twice).toBe(once);
+		const doc = new DOMParser().parseFromString(twice, "text/html");
+		expect(doc.querySelector("p").className).toBe("text-right");
+		expect(doc.querySelector("h2").className).toBe("brief-titel");
+		expect(doc.querySelector("h2").style.textAlign).toBe("center");
+	});
+
+	it("trennt Vorlagenklassen von Quill-Ausrichtung und temporärem Editor-Markup", () => {
+		const out = expectTokensPreserved(
+			'<p class="summe ql-align-right betrag hv-page-sim-next hv-footer-source-row ProseMirror-selectednode" ' +
+			'onclick="void 0" data-test="v"><span style="font-size: 13pt">{{ betrag }}</span></p>' +
+			'<h1 class="hv-footer-source">Titel</h1><h3>Hinweis</h3>' +
+			'<p class="&#123;&#123;ausdruck&#125;&#125;">Text</p>'
+		);
+		const doc = new DOMParser().parseFromString(out, "text/html");
+		expect(doc.querySelector("p").className).toBe("summe betrag");
+		expect(doc.querySelector("p").style.textAlign).toBe("right");
+		expect(doc.querySelector("p span").style.fontSize).toBe("13pt");
+		expect(doc.querySelector("[onclick], [data-test], h1[class], h3[class], p:last-child[class]")).toBeNull();
+	});
+
 	it("einfacher Platzhalter im Absatz", () => {
 		expectTokensPreserved("<p>Sehr geehrte/r {{ person.nachname }},</p>");
 	});

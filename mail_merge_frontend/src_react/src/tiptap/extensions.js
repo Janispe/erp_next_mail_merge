@@ -699,6 +699,18 @@ const ParagraphExtras = Extension.create({
 			{
 				types: ["paragraph", "heading"],
 				attributes: {
+					// Nur statische Vorlagenklassen übernehmen. Seitenvorschau und
+					// ProseMirror markieren Absätze vorübergehend im Editor-DOM.
+					templateClass: {
+						default: null,
+						parseHTML: (el) => {
+							if (/[{}\uE000\uE001]/.test(el.className)) return null;
+							return Array.from(el.classList)
+								.filter((name) => !/^(?:ProseMirror(?:-|$)|hv-page-sim-|hv-footer-source(?:-row)?$)/.test(name))
+								.join(" ") || null;
+						},
+						renderHTML: (attrs) => attrs.templateClass ? { class: attrs.templateClass } : {},
+					},
 					lineHeight: {
 						default: null,
 						parseHTML: (el) => el.style.lineHeight || null,
