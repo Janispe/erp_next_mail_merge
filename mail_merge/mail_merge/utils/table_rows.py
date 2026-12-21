@@ -2,6 +2,7 @@
 
 import re
 import secrets
+from collections import Counter
 from html.parser import HTMLParser
 
 import frappe
@@ -10,9 +11,7 @@ from frappe import _
 
 _START = re.compile(r"{%\s*for\s+[A-Za-z_]\w*\s+in\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*%}")
 _END = re.compile(r"{%\s*endfor\s*%}")
-_EMPTY_BLOCK = re.compile(
-	r"{%[-+]?\s*(for|if)\b[^%]*%}(?:\s|<[^>]*>)*{%[-+]?\s*end\1\b"
-)
+_BLOCK_TAG = re.compile(r"{%[-+]?\s*(for|if|elif|else|endif|endfor)\b(.*?)[-+]?%}", re.S)
 _SECTIONS = {"table", "thead", "tbody", "tfoot"}
 _TABLE_TAGS = _SECTIONS | {"tr", "td", "th", "caption"}
 
@@ -21,15 +20,14 @@ def _unsupported():
 	frappe.throw(_("Diese Tabellensteuerung kann nicht sicher gespeichert werden. Bitte HTML + Jinja verwenden."))
 
 
-class _Rows(HTMLParser):
+class _TableParser(HTMLParser):
 	"""Read source offsets before an HTML5 parser can foster-parent table text."""
 
 	def __init__(self, source):
 		super().__init__(convert_charrefs=False)
-		self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
+		self.inconsistent = False
 		self.stack = []
 		self.tables = self.rows = 0
-		self.controls = []
 		self.feed(source)
 		self.close()
 
@@ -53,7 +51,68 @@ class _Rows(HTMLParser):
 				return
 			if self.stack[index] == "table":
 				break
-		_unsupported()
+		self.inconsistent = True
+
+
+class _BlockPositions(_TableParser):
+	"""Compare legacy row controls without requiring them to be editable."""
+
+	def __init__(self, source):
+		self.row_blocks = Counter()
+		self.outside_blocks = Counter()
+		self.open_blocks = []
+		self.text_parts = 0
+		super().__init__(source)
+
+	def handle_data(self, data):
+		if self.stack and self.stack[-1] not in _SECTIONS:
+			return
+		last = 0
+		for match in _BLOCK_TAG.finditer(data):
+			if data[last:match.start()].strip():
+				self.text_parts += 1
+			last = match.end()
+			kind = match[1]
+			tag = (kind, match[2].strip())
+			if kind in {"if", "for"}:
+				self.open_blocks.append(([tag], self.tables, self.rows, bool(self.stack), self.text_parts))
+			elif self.open_blocks:
+				tags, table, row, inside, text_parts = self.open_blocks[-1]
+				tags.append(tag)
+				if kind in {"else", "elif"}:
+					continue
+				self.open_blocks.pop()
+				if table != self.tables or kind != "end" + tags[0][0]:
+					continue
+				if inside and self.stack and row < self.rows:
+					self.row_blocks[tuple(tags)] += 1
+				elif not inside and not self.stack and self.text_parts == text_parts:
+					self.outside_blocks[tuple(tags)] += 1
+		if data[last:].strip():
+			self.text_parts += 1
+
+
+def _check_displaced_controls(old, source):
+	if not old or old == source or "{%" not in old or "<table" not in old.lower():
+		return
+	before = _BlockPositions(old)
+	if before.row_blocks:
+		after = _BlockPositions(source)
+		# A matching block must disappear from the rows AND newly appear
+		# empty outside a table. Existing copies and cell conditions are unrelated.
+		lost = before.row_blocks - after.row_blocks
+		moved = after.outside_blocks - before.outside_blocks
+		if lost & moved:
+			_unsupported()
+
+
+class _Rows(_TableParser):
+	def __init__(self, source):
+		self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
+		self.controls = []
+		super().__init__(source)
+		if self.inconsistent:
+			_unsupported()
 
 	def handle_data(self, data):
 		if not self.stack or self.stack[-1] in {"td", "th", "caption"}:
@@ -91,11 +150,9 @@ class RichTextRows:
 		if self.content_type != "Textbaustein (Rich Text)" or not isinstance(source, str) or "{%" not in source:
 			return super()._sanitize_content(*args, **kwargs)
 
-		# Older editors may already have moved both tags outside the table.
+		# Older editors may already have moved the control tags outside the table.
 		previous = self.get_doc_before_save()
-		old = previous and previous.get(field)
-		if old and _EMPTY_BLOCK.search(source) and re.search(r"{%[^%]*%}\s*<tr\b", old, re.I):
-			_unsupported()
+		_check_displaced_controls(previous and previous.get(field), source)
 
 		if "<table" not in source.lower():
 			return super()._sanitize_content(*args, **kwargs)

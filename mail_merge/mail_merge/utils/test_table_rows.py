@@ -136,3 +136,78 @@ class TestTableRows(IntegrationTestCase):
 					doc.reload()
 					self.assertEqual(doc.get(field), "<p>Change</p>" + clean)
 					self.assertEqual(self.snapshots(version, filters, field), [clean, doc.get(field)])
+
+	def test_cell_condition_in_repeated_row_survives_resave(self):
+		source = (
+			"<table><tbody>{% for item in rows %}<tr><td>{{ item }}"
+			"{% if extra %}<br>{% endif %}</td></tr>{% endfor %}</tbody></table>"
+		)
+		for doc, field, version, filters in self.documents(source):
+			with self.subTest(kind=doc.doctype):
+				doc.reload()
+				clean = doc.get(field)
+				doc.save()
+				doc.reload()
+				self.assertEqual(doc.get(field), clean)
+				self.assertEqual(self.snapshots(version, filters, field), [clean])
+				for extra in (False, True):
+					html = frappe.render_template(clean, {"rows": ["A", "B"], "extra": extra})
+					self.assertEqual(html.count("<tr>"), 2)
+					self.assertEqual(html.count("<br"), 2 if extra else 0)
+
+				doc.set(field, "<p>Change</p>" + clean)
+				doc.save()
+				doc.reload()
+				self.assertEqual(doc.get(field), "<p>Change</p>" + clean)
+
+	def test_independent_blocks_are_not_displaced_row_controls(self):
+		empty = "{% for item in rows %}{% endfor %}"
+		for doc, field, *_ in self.documents(empty + LOOP):
+			doc.reload()
+			for source in (
+				empty + "<p>Replace table</p>",
+				LOOP,
+				"{% for item in rows %}<p>{{ item }}</p>{% endfor %}",
+				LOOP,
+				"{% if different %}{% endif %}<p>Other</p>",
+			):
+				doc.set(field, source)
+				doc.save()
+				doc.reload()
+				self.assertEqual(doc.get(field), source)
+
+	def test_displaced_branches_leave_legacy_rows_unchanged(self):
+		legacy = (
+			"<table><tbody>{% if show %}<tr><td>A</td></tr>"
+			"{% else %}<tr><td>B</td></tr>{% endif %}</tbody></table>"
+		)
+		moved = (
+			"{% if show %}{% else %}{% endif %}"
+			"<table><tbody><tr><td>A</td></tr><tr><td>B</td></tr></tbody></table>"
+		)
+		for doc, field, version, filters in self.documents("<p>Initial</p>"):
+			with self.subTest(kind=doc.doctype):
+				# Simulate a pre-existing source without passing it through today's editor.
+				frappe.db.set_value(doc.doctype, doc.name, field, legacy)
+				doc.reload()
+				self.assertEqual(doc.get(field), legacy)
+				modified = doc.modified
+				history = self.snapshots(version, filters, field)
+				doc.set(field, moved)
+				with self.assertRaisesRegex(frappe.ValidationError, r"HTML \+ Jinja"):
+					doc.save()
+				self.assertEqual(doc.get(field), moved)
+				doc.reload()
+				self.assertEqual(doc.get(field), legacy)
+				self.assertEqual(doc.modified, modified)
+				self.assertEqual(self.snapshots(version, filters, field), history)
+
+	def test_legacy_markup_can_be_repaired(self):
+		broken = LOOP.replace("<tbody>", "<tbody><tr><td>Header</th></tr>")
+		for doc, field, *_ in self.documents("<p>Initial</p>"):
+			frappe.db.set_value(doc.doctype, doc.name, field, broken)
+			doc.reload()
+			doc.set(field, LOOP)
+			doc.save()
+			doc.reload()
+			self.assertEqual(doc.get(field), LOOP)
