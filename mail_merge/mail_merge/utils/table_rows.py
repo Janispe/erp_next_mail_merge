@@ -23,8 +23,8 @@ def _unsupported():
 class _TableParser(HTMLParser):
 	"""Read source offsets before an HTML5 parser can foster-parent table text."""
 
-	def __init__(self, source):
-		super().__init__(convert_charrefs=False)
+	def __init__(self, source, *, convert_charrefs=False):
+		super().__init__(convert_charrefs=convert_charrefs)
 		self.inconsistent = False
 		self.stack = []
 		self.tables = self.rows = 0
@@ -62,7 +62,11 @@ class _BlockPositions(_TableParser):
 		self.outside_blocks = Counter()
 		self.open_blocks = []
 		self.text_parts = 0
-		super().__init__(source)
+		# HTMLParser splits text at literal '<' and can read x<limit as markup.
+		# Escape only inside statements on this comparison copy. Decoding HTML
+		# references once then gives one text node for either spelling of '<'.
+		comparison = _BLOCK_TAG.sub(lambda match: match[0].replace("<", "&lt;"), source)
+		super().__init__(comparison, convert_charrefs=True)
 
 	def handle_data(self, data):
 		if self.stack and self.stack[-1] not in _SECTIONS:

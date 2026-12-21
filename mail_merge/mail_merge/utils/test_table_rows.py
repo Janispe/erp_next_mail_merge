@@ -1,4 +1,5 @@
 import json
+from html import unescape
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -177,30 +178,75 @@ class TestTableRows(IntegrationTestCase):
 				self.assertEqual(doc.get(field), source)
 
 	def test_displaced_branches_leave_legacy_rows_unchanged(self):
-		legacy = (
-			"<table><tbody>{% if show %}<tr><td>A</td></tr>"
-			"{% else %}<tr><td>B</td></tr>{% endif %}</tbody></table>"
-		)
-		moved = (
-			"{% if show %}{% else %}{% endif %}"
-			"<table><tbody><tr><td>A</td></tr><tr><td>B</td></tr></tbody></table>"
-		)
 		for doc, field, version, filters in self.documents("<p>Initial</p>"):
-			with self.subTest(kind=doc.doctype):
-				# Simulate a pre-existing source without passing it through today's editor.
-				frappe.db.set_value(doc.doctype, doc.name, field, legacy)
-				doc.reload()
-				self.assertEqual(doc.get(field), legacy)
-				modified = doc.modified
-				history = self.snapshots(version, filters, field)
-				doc.set(field, moved)
-				with self.assertRaisesRegex(frappe.ValidationError, r"HTML \+ Jinja"):
+			for old, submitted in (
+				("show", "show"),
+				("show < 2", "show < 2"),
+				("show &lt; 2", "show &lt; 2"),
+				("show < 2", "show &lt; 2"),
+				("show &lt; 2", "show < 2"),
+				("show <= 2", "show &#60;= 2"),
+				("show &#x3c; 2", "show < 2"),
+				("show > 1", "show > 1"),
+				("show >= 1", "show &gt;= 1"),
+				("show == 1", "show == 1"),
+				("show != 1", "show != 1"),
+				("show<limit", "show&lt;limit"),
+			):
+				with self.subTest(kind=doc.doctype, old=old, submitted=submitted):
+					legacy = (
+						"<table><tbody>{% if " + old + " %}<tr><td>A</td></tr>"
+						"{% else %}<tr><td>B</td></tr>{% endif %}</tbody></table>"
+					)
+					moved = (
+						"{% if " + submitted + " %}{% else %}{% endif %}"
+						"<table><tbody><tr><td>A</td></tr><tr><td>B</td></tr></tbody></table>"
+					)
+					# Seed pre-existing source without passing it through today's editor.
+					frappe.db.set_value(doc.doctype, doc.name, field, legacy)
+					doc.reload()
+					self.assertEqual(doc.get(field), legacy)
+					modified = doc.modified
+					history = self.snapshots(version, filters, field)
+					doc.set(field, moved)
+					with self.assertRaisesRegex(frappe.ValidationError, r"HTML \+ Jinja"):
+						doc.save()
+					# Template validation decodes Jinja entities before the row guard.
+					self.assertEqual(doc.get(field), unescape(moved) if field == "content" else moved)
+					doc.reload()
+					self.assertEqual(doc.get(field), legacy)
+					self.assertEqual(doc.modified, modified)
+					self.assertEqual(self.snapshots(version, filters, field), history)
+
+	def test_row_comparisons_inside_table_remain_blocked(self):
+		for doc, field, version, filters in self.documents(LOOP):
+			for expression in ("show < 2", "show &lt; 2", "show &#60; 2"):
+				with self.subTest(kind=doc.doctype, expression=expression):
+					doc.reload()
+					doc.set(field, CONDITION.replace("if show", "if " + expression))
+					with self.assertRaisesRegex(frappe.ValidationError, r"HTML \+ Jinja"):
+						doc.save()
+					doc.reload()
+					self.assertEqual(doc.get(field), LOOP)
+					self.assertEqual(self.snapshots(version, filters, field), [LOOP])
+
+	def test_cell_comparison_uses_standard_html_sanitization(self):
+		for operator in ("<", "&lt;"):
+			source = LOOP.replace(
+				"<td><strong>{{ item }}</strong>",
+				'<td onclick="alert(1)">{% if show ' + operator + " 2 %}{{ item }}{% endif %}",
+			)
+			expected = LOOP.replace(
+				"<strong>{{ item }}</strong>", "{% if show &lt; 2 %}{{ item }}{% endif %}"
+			)
+			for doc, field, version, filters in self.documents(source):
+				with self.subTest(kind=doc.doctype, operator=operator):
+					doc.reload()
+					self.assertEqual(doc.get(field), expected)
 					doc.save()
-				self.assertEqual(doc.get(field), moved)
-				doc.reload()
-				self.assertEqual(doc.get(field), legacy)
-				self.assertEqual(doc.modified, modified)
-				self.assertEqual(self.snapshots(version, filters, field), history)
+					doc.reload()
+					self.assertEqual(doc.get(field), expected)
+					self.assertEqual(self.snapshots(version, filters, field), [expected])
 
 	def test_legacy_markup_can_be_repaired(self):
 		broken = LOOP.replace("<tbody>", "<tbody><tr><td>Header</th></tr>")
