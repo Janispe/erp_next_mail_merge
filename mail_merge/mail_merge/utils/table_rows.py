@@ -12,8 +12,11 @@ from frappe import _
 _START = re.compile(r"{%\s*for\s+[A-Za-z_]\w*\s+in\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*%}")
 _END = re.compile(r"{%\s*endfor\s*%}")
 _BLOCK_TAG = re.compile(r"{%[-+]?\s*(for|if|elif|else|endif|endfor)\b(.*?)[-+]?%}", re.S)
-_SECTIONS = {"table", "thead", "tbody", "tfoot"}
-_TABLE_TAGS = _SECTIONS | {"tr", "td", "th", "caption"}
+_GROUPS = {"thead", "tbody", "tfoot"}
+_SECTIONS = _GROUPS | {"table"}
+_CELLS = {"td", "th"}
+_CONTENT = _CELLS | {"caption"}
+_TABLE_TAGS = _SECTIONS | _CONTENT | {"tr"}
 
 
 def _unsupported():
@@ -27,33 +30,66 @@ class _TableParser(HTMLParser):
 		super().__init__(convert_charrefs=convert_charrefs)
 		self.inconsistent = False
 		self.stack = []
-		self.tables = self.rows = self.cells = 0
+		self.parents = []
+		self.tables = self.table_id = self.rows = self.cells = 0
 		self.feed(source)
 		self.close()
 
 	def handle_starttag(self, tag, attrs):
+		if tag not in _TABLE_TAGS:
+			return
 		if tag == "table":
+			# Nested tables have independent optional end tags and row counts.
+			if self.stack and self.stack[-1] not in _CONTENT:
+				self.inconsistent = True
+			self.parents.append((self.stack, self.table_id, self.rows, self.cells))
 			self.tables += 1
-		if tag == "tr":
+			self.table_id = self.tables
+			self.rows = self.cells = 0
+			self.stack = ["table"]
+			return
+		if not self.stack:
+			self.inconsistent = True
+			return
+
+		# HTMLParser only reports explicit ends. A new cell ends either kind
+		# of cell, a new row also ends the row, and a group ends all three.
+		if self.stack[-1] in _CELLS:
+			self.stack.pop()
+		if tag not in _CELLS and self.stack[-1] == "tr":
+			self.stack.pop()
+		if tag in _GROUPS or tag == "caption":
+			if self.stack[-1] in _GROUPS:
+				self.stack.pop()
+			valid_parent = self.stack[-1] == "table"
+		elif tag == "tr":
+			valid_parent = self.stack[-1] in _SECTIONS
 			self.rows += 1
-		if tag in {"td", "th"}:
+		else:
+			valid_parent = self.stack[-1] == "tr"
 			self.cells += 1
+		if not valid_parent:
+			self.inconsistent = True
+		self.stack.append(tag)
+
+	def handle_startendtag(self, tag, attrs):
+		# HTML table elements are not void elements. A trailing slash does
+		# not close them in the browser as it would in HTMLParser.
 		if tag in _TABLE_TAGS:
-			self.stack.append(tag)
+			self.inconsistent = True
+		else:
+			super().handle_startendtag(tag, attrs)
 
 	def handle_endtag(self, tag):
-		if tag not in _TABLE_TAGS or not self.stack:
+		if tag not in _TABLE_TAGS:
 			return
-		# HTMLParser does not synthesize optional end tags. Closing a row
-		# also ends its last cell, and closing a section ends its last row.
-		# Never match a closing tag against an enclosing table.
-		for index in range(len(self.stack) - 1, -1, -1):
-			if self.stack[index] == tag:
-				del self.stack[index:]
-				return
-			if self.stack[index] == "table":
-				break
-		self.inconsistent = True
+		if tag == "table" and self.parents:
+			self.stack, self.table_id, self.rows, self.cells = self.parents.pop()
+		elif tag in self.stack:
+			# Closing a row or section implicitly closes its descendants.
+			del self.stack[self.stack.index(tag):]
+		else:
+			self.inconsistent = True
 
 
 class _BlockPositions(_TableParser):
@@ -62,6 +98,7 @@ class _BlockPositions(_TableParser):
 	def __init__(self, source):
 		self.table_blocks = Counter()
 		self.outside_blocks = Counter()
+		self.pending_cell_blocks = Counter()
 		self.open_blocks = []
 		self.text_parts = 0
 		# HTMLParser splits text at literal '<' and can read x<limit as markup.
@@ -70,18 +107,34 @@ class _BlockPositions(_TableParser):
 		comparison = _BLOCK_TAG.sub(lambda match: match[0].replace("<", "&lt;"), source)
 		super().__init__(comparison, convert_charrefs=True)
 
+	def handle_starttag(self, tag, attrs):
+		# Foster parenting of an inner table moves controls into its parent
+		# cell. Only consider empty blocks followed by a table in that cell.
+		if tag in {"br", "img", "hr"} and self.stack and self.stack[-1] in _CONTENT:
+			self.text_parts += 1
+		if tag == "table":
+			self.outside_blocks.update(self.pending_cell_blocks)
+		if tag in _TABLE_TAGS:
+			self.pending_cell_blocks.clear()
+		super().handle_starttag(tag, attrs)
+
+	def handle_endtag(self, tag):
+		if tag in _TABLE_TAGS:
+			self.pending_cell_blocks.clear()
+		super().handle_endtag(tag)
+
 	def _position(self):
 		# Compare the number of children within the same parent. A block
 		# between cells must start and finish in the very same row.
 		if not self.stack:
 			return ("outside", self.tables), self.text_parts
+		if self.stack[-1] in _CONTENT:
+			return ("cell", self.table_id, self.cells, self.tables), self.text_parts
 		if self.stack[-1] == "tr":
-			return ("row", self.tables, self.rows), self.cells
-		return ("table", self.tables), self.rows
+			return ("row", self.table_id, self.rows), self.cells
+		return ("table", self.table_id), self.rows
 
 	def handle_data(self, data):
-		if self.stack and self.stack[-1] in {"td", "th", "caption"}:
-			return
 		last = 0
 		for match in _BLOCK_TAG.finditer(data):
 			if data[last:match.start()].strip():
@@ -100,10 +153,12 @@ class _BlockPositions(_TableParser):
 				self.open_blocks.pop()
 				if start_parent != parent or kind != "end" + tags[0][0]:
 					continue
-				if self.stack and start_count < count:
+				if parent[0] in {"table", "row"} and start_count < count:
 					self.table_blocks[tuple(tags)] += 1
-				elif not self.stack and start_count == count:
+				elif parent[0] == "outside" and start_count == count:
 					self.outside_blocks[tuple(tags)] += 1
+				elif parent[0] == "cell" and start_count == count:
+					self.pending_cell_blocks[tuple(tags)] += 1
 		if data[last:].strip():
 			self.text_parts += 1
 
@@ -127,11 +182,11 @@ class _Rows(_TableParser):
 		self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
 		self.controls = []
 		super().__init__(source)
-		if self.inconsistent:
+		if self.inconsistent or self.parents:
 			_unsupported()
 
 	def handle_data(self, data):
-		if not self.stack or self.stack[-1] in {"td", "th", "caption"}:
+		if not self.stack or self.stack[-1] in _CONTENT:
 			return
 		line, column = self.getpos()
 		for match in re.finditer(r"{%", data):
@@ -139,7 +194,7 @@ class _Rows(_TableParser):
 			token = (_START if len(self.controls) % 2 == 0 else _END).match(data, match.start())
 			if not token or self.stack[-1] not in _SECTIONS:
 				_unsupported()
-			self.controls.append((offset, token[0], self.tables, self.rows))
+			self.controls.append((offset, token[0], self.table_id, self.rows))
 
 	def signature(self, source):
 		if len(self.controls) % 2:

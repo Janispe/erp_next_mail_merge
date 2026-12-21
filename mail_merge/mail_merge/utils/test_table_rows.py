@@ -61,6 +61,10 @@ class TestTableRows(IntegrationTestCase):
 				LOOP.replace("</tr>", "</tr><tr><td>More</td></tr>"),
 				LOOP.replace("in rows", 'in rows <img src=x onerror="alert(1)">'),
 				LOOP.replace("{% endfor %}", ""),
+				LOOP.replace("</table>", ""),
+				LOOP.replace("<tbody>", "<tbody><tr/>"),
+				LOOP.replace("<tbody>", "<tbody><td>Missing row</td>"),
+				LOOP.replace("{{ item }}", "<table></td></table>"),
 				LOOP.replace("<tbody>", "<tbody><tr><td>Header</th></tr>"),
 				CONDITION.replace("<tbody>", "<tbody><tr><th>Header</tr>"),
 			):
@@ -296,3 +300,109 @@ class TestTableRows(IntegrationTestCase):
 			doc.save()
 			doc.reload()
 			self.assertEqual(doc.get(field), LOOP)
+
+	def test_implicit_row_and_section_ends_before_controls(self):
+		for prefix, section, fixed_rows in (
+			("<tbody><tr><td>Header<tr><td>X</td></tr>", "tbody", 2),
+			("<tbody><tr><th>A<tr><th>B<tr><td>C</tr>", "tbody", 3),
+			("<thead><tr><th>A<tbody>", "tbody", 1),
+			("<tbody><tr><td>A<tbody><tr><td>B<tbody>", "tbody", 2),
+			("<tbody><tr><td>A<tfoot>", "tfoot", 1),
+			("<tbody><tr><td>A<thead>", "thead", 1),
+		):
+			source = LOOP.replace("<tbody>", prefix).replace("</tbody>", f"</{section}>")
+			for doc, field, version, filters in self.documents(source):
+				with self.subTest(kind=doc.doctype, prefix=prefix):
+					doc.reload()
+					clean = doc.get(field)
+					self.assertIn("{% for item in rows %}<tr>", clean)
+					self.assertIn("</tr>{% endfor %}</" + section + ">", clean)
+					for rows in ([], ["A", "B"]):
+						html = frappe.render_template(clean, {"rows": rows})
+						self.assertEqual(html.count("<tr>"), fixed_rows + len(rows))
+					doc.set(field, "<p>Change</p>" + source)
+					doc.save()
+					doc.reload()
+					self.assertEqual(doc.get(field), "<p>Change</p>" + clean)
+					doc.set(field, source.replace("for item in rows", "if show").replace("endfor", "endif"))
+					with self.assertRaisesRegex(frappe.ValidationError, r"HTML \+ Jinja"):
+						doc.save()
+					doc.reload()
+					self.assertEqual(doc.get(field), "<p>Change</p>" + clean)
+					self.assertEqual(self.snapshots(version, filters, field), [clean, doc.get(field)])
+
+	def test_legacy_controls_after_optional_end_tags(self):
+		for doc, field, version, filters in self.documents("<p>Initial</p>"):
+			for first, second in (("td", "th"), ("th", "td"), ("td", "td"), ("th", "th")):
+				with self.subTest(kind=doc.doctype, first=first, second=second):
+					prefix = f"<table><tbody><tr><{first}>A<{second}>B</{second}>"
+					left = f"<{first}>C</{first}>"
+					right = f"<{second}>D</{second}>"
+					end = "</tr></tbody></table>"
+					legacy = prefix + "{% if show %}" + left + "{% else %}" + right + "{% endif %}" + end
+					fixed = prefix.replace(">A<", f">A</{first}><")
+					moved = "{% if show %}{% else %}{% endif %}" + fixed + left + right + end
+					self.assert_displacement_blocked(doc, field, version, filters, legacy, moved)
+
+			for prefix in ("<tbody><tr><td>A<tr><td>B</td></tr>", "<thead><tr><th>A<tbody>"):
+				with self.subTest(kind=doc.doctype, prefix=prefix):
+					legacy = CONDITION.replace("<tbody>", prefix)
+					moved = "{% if show %}{% endif %}" + legacy.replace("{% if show %}", "").replace("{% endif %}", "")
+					self.assert_displacement_blocked(doc, field, version, filters, legacy, moved)
+
+	def test_nested_table_keeps_outer_cell_and_row_context(self):
+		inner = "<table><tbody><tr><td>Inner</td></tr></tbody></table>"
+		outer = "<table><tbody><tr><td>{% if show %}" + inner + "{% endif %}</td></tr></tbody></table>"
+		for source in (outer, LOOP.replace("{{ item }}", "{{ item }}" + inner), outer.replace(inner, LOOP)):
+			for doc, field, version, filters in self.documents(source):
+				with self.subTest(kind=doc.doctype, source=source):
+					doc.reload()
+					self.assertEqual(doc.get(field), source)
+					doc.save()
+					doc.reload()
+					self.assertEqual(doc.get(field), source)
+					self.assertEqual(self.snapshots(version, filters, field), [source])
+
+	def test_implicit_ends_are_scoped_to_the_inner_table(self):
+		inner = "<table><thead><tr><th>A<tbody><tr><td>B<th>C<tr><td>D</table>"
+		fixed = (
+			"<table><thead><tr><th>A</th></tr></thead>"
+			"<tbody><tr><td>B</td><th>C</th></tr><tr><td>D</td></tr></tbody></table>"
+		)
+		outer = "<table><tbody><tr><td>" + inner + "{% if show %}Cell{% endif %}</td></tr></tbody></table>"
+		for doc, field, version, filters in self.documents(outer + LOOP):
+			doc.reload()
+			clean = outer.replace(inner, fixed) + LOOP
+			self.assertEqual(doc.get(field), clean)
+			doc.save()
+			doc.reload()
+			self.assertEqual(doc.get(field), clean)
+			self.assertEqual(self.snapshots(version, filters, field), [clean])
+			for show in (False, True):
+				html = frappe.render_template(clean, {"show": show, "rows": ["X", "Y"]})
+				self.assertEqual("Cell" in html, show)
+				self.assertEqual(html.count("<tr>"), 6)
+
+	def test_legacy_inner_controls_displaced_into_parent_cell(self):
+		inner = CONDITION.replace("<tbody>", "<tbody><tr><td>A<tr><td>B</td></tr>")
+		outer = "<table><tbody><tr><td>{}</td></tr></tbody></table>"
+		bare = inner.replace("{% if show %}", "").replace("{% endif %}", "")
+		moved = outer.format("{% if show %}{% endif %}" + bare)
+		for doc, field, version, filters in self.documents("<p>Initial</p>"):
+			with self.subTest(kind=doc.doctype):
+				self.assert_displacement_blocked(doc, field, version, filters, outer.format(inner), moved)
+
+	def test_cell_conditions_next_to_nested_tables_are_independent(self):
+		inner = "<table><tbody><tr><td>Inner</td></tr></tbody></table>"
+		prefix = "<table><tbody><tr><td>{% if show %}"
+		for body in ("Visible{% endif %}", "<br>{% endif %}", "<br>{% endif %}</td><td>"):
+			source = prefix + body + inner + "</td></tr></tbody></table>"
+			for doc, field, version, filters in self.documents("<p>Initial</p>"):
+				legacy = "<table><tbody><tr><td>" + CONDITION + "</td></tr></tbody></table>"
+				frappe.db.set_value(doc.doctype, doc.name, field, legacy)
+				doc.reload()
+				doc.set(field, source)
+				doc.save()
+				doc.reload()
+				self.assertEqual(doc.get(field), source)
+				self.assertEqual(self.snapshots(version, filters, field)[-1], source)
