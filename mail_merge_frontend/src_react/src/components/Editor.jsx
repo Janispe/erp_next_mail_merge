@@ -7,7 +7,7 @@ import { Icon } from "./Icon.jsx";
 import { SNIPPETS } from "../data.js";
 import { buildExtensions } from "../tiptap/extensions.js";
 import { decorateForTiptap, serializeToTokens, groupForToken } from "../tiptap/tokens.js";
-import { diffTokens } from "../tiptap/validateJinja.js";
+import { diffTokens, safeRowControls } from "../tiptap/validateJinja.js";
 import { loadPref, savePref } from "../persist.js";
 
 const pageSimPluginKey = new PluginKey("hvPageSimulation");
@@ -1000,6 +1000,9 @@ export const Editor = ({
 }) => {
 	const hasHtml = typeof template.htmlContent === "string";
 	const [safety, setSafety] = useState(null); // null = sicher; sonst { lost, added }
+	// The parent can request a preview in this same effect cycle, before
+	// setSafety has triggered another render.
+	const protectedSource = useRef(null);
 	const editable = hasHtml && !!canWrite && !safety;
 	const [revision, force] = useState(0);
 	const fileInputRef = useRef(null);
@@ -1051,12 +1054,13 @@ export const Editor = ({
 	useEffect(() => {
 		if (!editor) return;
 		const original = template.htmlContent || "";
-		editor.commands.setContent(decorateForTiptap(original), false);
+		editor.commands.setContent(safeRowControls(original) ? decorateForTiptap(original) : "", false);
 		schedulePageSimulation(editor);
 		// Token-Erhalt-Check: ging beim Laden ein Token verloren (nicht modellierbare Struktur)?
 		const back = serializeToTokens(editor.getHTML());
 		const d = diffTokens(original, back);
 		const info = d.ok ? null : d;
+		protectedSource.current = info ? original : null;
 		setSafety(info);
 		onSafety && onSafety(info);
 	}, [editor, template.id, template.htmlContent, onSafety]);
@@ -1125,7 +1129,7 @@ export const Editor = ({
 		if (!editor || !contentRef) return;
 		contentRef.current = {
 			editor,
-			getHtml: () => serializeToTokens(editor.getHTML()),
+			getHtml: () => protectedSource.current ?? serializeToTokens(editor.getHTML()),
 			insertToken: (raw) => insertRawToken(editor, raw),
 		};
 		return () => {
@@ -1204,7 +1208,7 @@ export const Editor = ({
 						{Object.keys(safety.lost || {}).length
 							? ` (z. B. ${Object.keys(safety.lost).slice(0, 3).join(", ")})`
 							: ""}
-						. Read-only — bitte im klassischen Formular bearbeiten.
+						. Schreibgeschützt. Bitte HTML + Jinja verwenden.
 					</span>
 				</div>
 			)}

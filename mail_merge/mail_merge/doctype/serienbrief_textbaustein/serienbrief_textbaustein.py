@@ -5,12 +5,15 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint, cstr, strip_html_tags
 
+from mail_merge.mail_merge.utils.table_rows import RichTextRows
 from mail_merge.mail_merge.utils import versioning
 from mail_merge.mail_merge.utils import textbaustein_versions as tbv
 from mail_merge.mail_merge.utils.serienbrief_pdf_form import extract_pdf_form_field_names
 
 
-class SerienbriefTextbaustein(Document):
+class SerienbriefTextbaustein(RichTextRows, Document):
+	rich_text_field = "text_content"
+
 	def validate(self):
 		previous = self.get_doc_before_save()
 		if previous and previous.get("assistant_created"):

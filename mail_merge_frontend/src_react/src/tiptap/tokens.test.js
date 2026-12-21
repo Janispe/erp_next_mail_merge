@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { Editor } from "@tiptap/core";
 import { buildExtensions } from "./extensions.js";
 import { decorateForTiptap, serializeToTokens, tokenMultiset } from "./tokens.js";
-import { validateJinjaBalance, diffTokens } from "./validateJinja.js";
+import { validateJinjaBalance, diffTokens, safeRowControls } from "./validateJinja.js";
 
 // Voller Round-Trip: DB-HTML -> decorate -> echter TipTap-Parse -> getHTML -> serialize.
 function roundTrip(dbHtml) {
@@ -281,4 +281,25 @@ describe("validateJinjaBalance", () => {
 	it("falsche Verschachtelung", () => {
 		expect(validateJinjaBalance("{% if a %}{% endfor %}").ok).toBe(false);
 	});
+});
+
+it("blocks a displaced row condition even with identical tokens", () => {
+	const source = "<table><tbody>{% if show %}<tr><td>Row</td></tr>{% endif %}</tbody></table>";
+	const back = roundTrip(source);
+	expect(tokenMultiset(back)).toEqual(tokenMultiset(source));
+	expect(diffTokens(source, back).ok).toBe(false);
+});
+
+it("tracks the repeated row across imports without restricting cell or table conditions", () => {
+	const fixed = "<tr><td>Fixed</td></tr>";
+	const loop = "{% for x in doc.rows %}<tr><td>{{ x }}</td></tr>{% endfor %}";
+	const table = (body) => `<table><tbody>${body}</tbody></table>`;
+	const source = table(fixed + loop);
+	const once = roundTrip(source);
+	expect(diffTokens(source, once).ok).toBe(true);
+	expect(diffTokens(once, roundTrip(once)).ok).toBe(true);
+	expect(diffTokens(source, table(loop + fixed)).ok).toBe(false);
+	expect(safeRowControls(table(loop.replace("</tr>", "</tr>" + fixed)))).toBe(false);
+	expect(safeRowControls("{% if show %}" + table(fixed) + "{% endif %}")).toBe(true);
+	expect(safeRowControls(table("<tr><td>{% if ok %}{{ x }}{% endif %}</td></tr>"))).toBe(true);
 });
