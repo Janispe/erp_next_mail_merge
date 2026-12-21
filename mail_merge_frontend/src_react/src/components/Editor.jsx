@@ -1000,6 +1000,9 @@ export const Editor = ({
 }) => {
 	const hasHtml = typeof template.htmlContent === "string";
 	const [safety, setSafety] = useState(null); // null = sicher; sonst { lost, added }
+	// The parent can request a preview in this same effect cycle, before
+	// setSafety has triggered another render.
+	const protectedSource = useRef(null);
 	const editable = hasHtml && !!canWrite && !safety;
 	const [revision, force] = useState(0);
 	const fileInputRef = useRef(null);
@@ -1057,6 +1060,7 @@ export const Editor = ({
 		const back = serializeToTokens(editor.getHTML());
 		const d = diffTokens(original, back);
 		const info = d.ok ? null : d;
+		protectedSource.current = info ? original : null;
 		setSafety(info);
 		onSafety && onSafety(info);
 	}, [editor, template.id, template.htmlContent, onSafety]);
@@ -1125,13 +1129,13 @@ export const Editor = ({
 		if (!editor || !contentRef) return;
 		contentRef.current = {
 			editor,
-			getHtml: () => safety ? template.htmlContent : serializeToTokens(editor.getHTML()),
+			getHtml: () => protectedSource.current ?? serializeToTokens(editor.getHTML()),
 			insertToken: (raw) => insertRawToken(editor, raw),
 		};
 		return () => {
 			if (contentRef.current && contentRef.current.editor === editor) contentRef.current = null;
 		};
-	}, [editor, contentRef, safety, template.htmlContent]);
+	}, [editor, contentRef]);
 
 	// --- Kontrollfluss-Menü (Jinja-Snippets) ---
 	const [slashOpen, setSlashOpen] = useState(false);

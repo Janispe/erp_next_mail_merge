@@ -14,6 +14,7 @@ _EMPTY_BLOCK = re.compile(
 	r"{%[-+]?\s*(for|if)\b[^%]*%}(?:\s|<[^>]*>)*{%[-+]?\s*end\1\b"
 )
 _SECTIONS = {"table", "thead", "tbody", "tfoot"}
+_TABLE_TAGS = _SECTIONS | {"tr", "td", "th", "caption"}
 
 
 def _unsupported():
@@ -37,12 +38,22 @@ class _Rows(HTMLParser):
 			self.tables += 1
 		if tag == "tr":
 			self.rows += 1
-		if tag in _SECTIONS or tag in {"tr", "td", "th", "caption"}:
+		if tag in _TABLE_TAGS:
 			self.stack.append(tag)
 
 	def handle_endtag(self, tag):
-		if self.stack and self.stack[-1] == tag:
-			self.stack.pop()
+		if tag not in _TABLE_TAGS or not self.stack:
+			return
+		# HTMLParser does not synthesize optional end tags. Closing a row
+		# also ends its last cell, and closing a section ends its last row.
+		# Never match a closing tag against an enclosing table.
+		for index in range(len(self.stack) - 1, -1, -1):
+			if self.stack[index] == tag:
+				del self.stack[index:]
+				return
+			if self.stack[index] == "table":
+				break
+		_unsupported()
 
 	def handle_data(self, data):
 		if not self.stack or self.stack[-1] in {"td", "th", "caption"}:

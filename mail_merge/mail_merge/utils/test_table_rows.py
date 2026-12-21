@@ -60,6 +60,8 @@ class TestTableRows(IntegrationTestCase):
 				LOOP.replace("</tr>", "</tr><tr><td>More</td></tr>"),
 				LOOP.replace("in rows", 'in rows <img src=x onerror="alert(1)">'),
 				LOOP.replace("{% endfor %}", ""),
+				LOOP.replace("<tbody>", "<tbody><tr><td>Header</th></tr>"),
+				CONDITION.replace("<tbody>", "<tbody><tr><th>Header</tr>"),
 			):
 				doc.reload()
 				doc.set(field, source)
@@ -116,3 +118,21 @@ class TestTableRows(IntegrationTestCase):
 			doc.reload()
 			self.assertEqual(doc.get(field), clean)
 			self.assertEqual(self.snapshots(version, filters, field), [clean])
+
+	def test_implicit_cell_end_before_loop(self):
+		for cell in ("td", "th"):
+			header = f"<tr><{cell}>Header</tr>"
+			source = LOOP.replace("<tbody>", "<tbody>" + header)
+			for doc, field, version, filters in self.documents(source):
+				with self.subTest(cell=cell, kind=doc.doctype):
+					doc.reload()
+					clean = doc.get(field)
+					self.assertIn("</tr>{% for item in rows %}<tr>", clean)
+					self.assertIn("</tr>{% endfor %}</tbody>", clean)
+					self.assertEqual(frappe.render_template(clean, {"rows": []}).count("<tr>"), 1)
+					self.assertEqual(frappe.render_template(clean, {"rows": ["A", "B"]}).count("<tr>"), 3)
+					doc.set(field, "<p>Change</p>" + source)
+					doc.save()
+					doc.reload()
+					self.assertEqual(doc.get(field), "<p>Change</p>" + clean)
+					self.assertEqual(self.snapshots(version, filters, field), [clean, doc.get(field)])
