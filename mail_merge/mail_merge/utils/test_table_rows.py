@@ -202,21 +202,60 @@ class TestTableRows(IntegrationTestCase):
 						"{% if " + submitted + " %}{% else %}{% endif %}"
 						"<table><tbody><tr><td>A</td></tr><tr><td>B</td></tr></tbody></table>"
 					)
-					# Seed pre-existing source without passing it through today's editor.
-					frappe.db.set_value(doc.doctype, doc.name, field, legacy)
+					self.assert_displacement_blocked(doc, field, version, filters, legacy, moved)
+
+	def test_displaced_branches_between_cells_leave_legacy_rows_unchanged(self):
+		for doc, field, version, filters in self.documents("<p>Initial</p>"):
+			for cell in ("td", "th"):
+				with self.subTest(kind=doc.doctype, cell=cell):
+					first = f"<{cell}>A</{cell}>"
+					second = f"<{cell}>B</{cell}>"
+					legacy = (
+						"<table><tbody><tr>{% if show %}" + first + "{% else %}" + second
+						+ "{% endif %}</tr></tbody></table>"
+					)
+					moved = (
+						"{% if show %}{% else %}{% endif %}<table><tbody><tr>"
+						+ first + second + "</tr></tbody></table>"
+					)
+					self.assert_displacement_blocked(doc, field, version, filters, legacy, moved)
+
+	def assert_displacement_blocked(self, doc, field, version, filters, legacy, moved):
+		# Seed pre-existing source without passing it through today's editor.
+		frappe.db.set_value(doc.doctype, doc.name, field, legacy)
+		doc.reload()
+		self.assertEqual(doc.get(field), legacy)
+		modified = doc.modified
+		history = self.snapshots(version, filters, field)
+		doc.set(field, moved)
+		with self.assertRaisesRegex(frappe.ValidationError, r"HTML \+ Jinja"):
+			doc.save()
+		# Template validation decodes Jinja entities before the row guard.
+		self.assertEqual(doc.get(field), unescape(moved) if field == "content" else moved)
+		doc.reload()
+		self.assertEqual(doc.get(field), legacy)
+		self.assertEqual(doc.modified, modified)
+		self.assertEqual(self.snapshots(version, filters, field), history)
+
+	def test_branches_inside_cells_remain_editable(self):
+		for cell in ("td", "th"):
+			source = (
+				f"<table><tbody><tr><{cell}>" + "{% if show %}A{% else %}B{% endif %}"
+				+ f"</{cell}></tr></tbody></table>"
+			)
+			for doc, field, version, filters in self.documents(source):
+				with self.subTest(kind=doc.doctype, cell=cell):
 					doc.reload()
-					self.assertEqual(doc.get(field), legacy)
-					modified = doc.modified
-					history = self.snapshots(version, filters, field)
-					doc.set(field, moved)
-					with self.assertRaisesRegex(frappe.ValidationError, r"HTML \+ Jinja"):
-						doc.save()
-					# Template validation decodes Jinja entities before the row guard.
-					self.assertEqual(doc.get(field), unescape(moved) if field == "content" else moved)
+					self.assertEqual(doc.get(field), source)
+					updated = "<p>Change</p>" + source
+					doc.set(field, updated)
+					doc.save()
 					doc.reload()
-					self.assertEqual(doc.get(field), legacy)
-					self.assertEqual(doc.modified, modified)
-					self.assertEqual(self.snapshots(version, filters, field), history)
+					self.assertEqual(doc.get(field), updated)
+					self.assertEqual(self.snapshots(version, filters, field), [source, updated])
+					for show, value in ((True, "A"), (False, "B")):
+						html = frappe.render_template(doc.get(field), {"show": show})
+						self.assertIn(f"<{cell}>{value}</{cell}>", html)
 
 	def test_row_comparisons_inside_table_remain_blocked(self):
 		for doc, field, version, filters in self.documents(LOOP):

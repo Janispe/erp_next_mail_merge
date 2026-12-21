@@ -27,7 +27,7 @@ class _TableParser(HTMLParser):
 		super().__init__(convert_charrefs=convert_charrefs)
 		self.inconsistent = False
 		self.stack = []
-		self.tables = self.rows = 0
+		self.tables = self.rows = self.cells = 0
 		self.feed(source)
 		self.close()
 
@@ -36,6 +36,8 @@ class _TableParser(HTMLParser):
 			self.tables += 1
 		if tag == "tr":
 			self.rows += 1
+		if tag in {"td", "th"}:
+			self.cells += 1
 		if tag in _TABLE_TAGS:
 			self.stack.append(tag)
 
@@ -55,10 +57,10 @@ class _TableParser(HTMLParser):
 
 
 class _BlockPositions(_TableParser):
-	"""Compare legacy row controls without requiring them to be editable."""
+	"""Compare legacy row and cell controls without requiring them to be editable."""
 
 	def __init__(self, source):
-		self.row_blocks = Counter()
+		self.table_blocks = Counter()
 		self.outside_blocks = Counter()
 		self.open_blocks = []
 		self.text_parts = 0
@@ -68,8 +70,17 @@ class _BlockPositions(_TableParser):
 		comparison = _BLOCK_TAG.sub(lambda match: match[0].replace("<", "&lt;"), source)
 		super().__init__(comparison, convert_charrefs=True)
 
+	def _position(self):
+		# Compare the number of children within the same parent. A block
+		# between cells must start and finish in the very same row.
+		if not self.stack:
+			return ("outside", self.tables), self.text_parts
+		if self.stack[-1] == "tr":
+			return ("row", self.tables, self.rows), self.cells
+		return ("table", self.tables), self.rows
+
 	def handle_data(self, data):
-		if self.stack and self.stack[-1] not in _SECTIONS:
+		if self.stack and self.stack[-1] in {"td", "th", "caption"}:
 			return
 		last = 0
 		for match in _BLOCK_TAG.finditer(data):
@@ -78,19 +89,20 @@ class _BlockPositions(_TableParser):
 			last = match.end()
 			kind = match[1]
 			tag = (kind, match[2].strip())
+			parent, count = self._position()
 			if kind in {"if", "for"}:
-				self.open_blocks.append(([tag], self.tables, self.rows, bool(self.stack), self.text_parts))
+				self.open_blocks.append(([tag], parent, count))
 			elif self.open_blocks:
-				tags, table, row, inside, text_parts = self.open_blocks[-1]
+				tags, start_parent, start_count = self.open_blocks[-1]
 				tags.append(tag)
 				if kind in {"else", "elif"}:
 					continue
 				self.open_blocks.pop()
-				if table != self.tables or kind != "end" + tags[0][0]:
+				if start_parent != parent or kind != "end" + tags[0][0]:
 					continue
-				if inside and self.stack and row < self.rows:
-					self.row_blocks[tuple(tags)] += 1
-				elif not inside and not self.stack and self.text_parts == text_parts:
+				if self.stack and start_count < count:
+					self.table_blocks[tuple(tags)] += 1
+				elif not self.stack and start_count == count:
 					self.outside_blocks[tuple(tags)] += 1
 		if data[last:].strip():
 			self.text_parts += 1
@@ -100,11 +112,11 @@ def _check_displaced_controls(old, source):
 	if not old or old == source or "{%" not in old or "<table" not in old.lower():
 		return
 	before = _BlockPositions(old)
-	if before.row_blocks:
+	if before.table_blocks:
 		after = _BlockPositions(source)
-		# A matching block must disappear from the rows AND newly appear
+		# A matching block must disappear from the table AND newly appear
 		# empty outside a table. Existing copies and cell conditions are unrelated.
-		lost = before.row_blocks - after.row_blocks
+		lost = before.table_blocks - after.table_blocks
 		moved = after.outside_blocks - before.outside_blocks
 		if lost & moved:
 			_unsupported()
